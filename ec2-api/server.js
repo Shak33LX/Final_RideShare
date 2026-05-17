@@ -197,6 +197,105 @@ function buildSlots(from = "09:00", to = "17:00") {
   return slots.length ? slots : [{ t: "9AM-10AM", taken: false }];
 }
 
+function parseClockTime(value, fallback = 9 * 60) {
+  const raw = String(value || "").trim();
+  const match = raw.match(/^(\d{1,2}):(\d{2})$/);
+  if (match) {
+    const hours = Number(match[1]);
+    const minutes = Number(match[2]);
+    if (hours >= 0 && hours < 24 && minutes >= 0 && minutes < 60) {
+      return hours * 60 + minutes;
+    }
+  }
+  return fallback;
+}
+
+function parseAmPmToken(token) {
+  const match = String(token || "").trim().match(/^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)$/i);
+  if (!match) return null;
+  let hours = Number(match[1]) % 12;
+  const minutes = Number(match[2] || 0);
+  if (match[3].toUpperCase() === "PM") hours += 12;
+  return hours * 60 + minutes;
+}
+
+function parseSlotRange(label) {
+  const raw = String(label || "").trim();
+  if (!raw) return null;
+
+  const clockParts = raw.split(/\s*[–-]\s*/);
+  if (clockParts.length === 2 && clockParts[0].includes(":")) {
+    const startMinutes = parseClockTime(clockParts[0]);
+    const endMinutes = parseClockTime(clockParts[1], startMinutes + 60);
+    if (endMinutes > startMinutes) return { startMinutes, endMinutes };
+  }
+
+  const ampmParts = raw.split(/\s*-\s*/);
+  if (ampmParts.length === 2) {
+    const startMinutes = parseAmPmToken(ampmParts[0]);
+    const endMinutes = parseAmPmToken(ampmParts[1]);
+    if (startMinutes !== null && endMinutes !== null && endMinutes > startMinutes) {
+      return { startMinutes, endMinutes };
+    }
+  }
+
+  return null;
+}
+
+function rangesOverlap(a, b) {
+  return a.startMinutes < b.endMinutes && b.startMinutes < a.endMinutes;
+}
+
+function validateBookingRange(bike, slotLabel) {
+  const range = parseSlotRange(slotLabel);
+  if (!range) {
+    throw new Error("Invalid booking time range.");
+  }
+
+  const schedule = bike.schedule || {};
+  const window = {
+    startMinutes: parseClockTime(schedule.from, 9 * 60),
+    endMinutes: Math.max(parseClockTime(schedule.to, 17 * 60), parseClockTime(schedule.from, 9 * 60) + 60),
+  };
+
+  if (range.startMinutes < window.startMinutes || range.endMinutes > window.endMinutes) {
+    throw new Error("Booking must stay within the owner's available hours.");
+  }
+  if (range.endMinutes - range.startMinutes < 60) {
+    throw new Error("Minimum booking duration is 1 hour.");
+  }
+
+  const slots = Array.isArray(bike.slots) ? bike.slots : [];
+  const hasConflict = slots.some((slot) => {
+    if (!slot.taken) return false;
+    const booked = parseSlotRange(slot.t);
+    return booked ? rangesOverlap(booked, range) : false;
+  });
+  if (hasConflict) {
+    throw new Error("This time overlaps an existing booking.");
+  }
+
+  return range;
+}
+
+function markSlotsForBookingRange(slots, slotLabel) {
+  const range = parseSlotRange(slotLabel);
+  if (!range) return slots;
+  return slots.map((slot) => {
+    const slotRange = parseSlotRange(slot.t);
+    if (slotRange && rangesOverlap(slotRange, range)) {
+      return { ...slot, taken: true };
+    }
+    return slot;
+  });
+}
+
+function bookingHoursFromRange(slotLabel) {
+  const range = parseSlotRange(slotLabel);
+  if (!range) return 1;
+  return Math.max(1, Math.round((range.endMinutes - range.startMinutes) / 60));
+}
+
 async function getUserProfile(uid) {
   const userSnap = await db.collection("users").doc(uid).get();
   return userSnap.exists ? userSnap.data() : {};
@@ -338,20 +437,13 @@ async function updateBikeSlotState(tx, bikeId, slotLabel) {
   const slots = Array.isArray(bikeData.slots)
     ? bikeData.slots.map((slot) => ({ ...slot }))
     : [];
-  const slotIndex = slots.findIndex((slot) => slot.t === slotLabel);
 
-  if (slotIndex === -1) {
-    throw new Error("Selected slot is no longer available.");
-  }
-  if (slots[slotIndex].taken) {
-    throw new Error("Selected slot has already been booked.");
-  }
-
-  slots[slotIndex].taken = true;
-  const hasFreeSlot = slots.some((slot) => !slot.taken);
+  validateBookingRange(bikeData, slotLabel);
+  const nextSlots = markSlotsForBookingRange(slots, slotLabel);
+  const hasFreeSlot = nextSlots.some((slot) => !slot.taken);
 
   tx.update(bikeRef, {
-    slots,
+    slots: nextSlots,
     avail: hasFreeSlot,
     updatedAt: FieldValue.serverTimestamp(),
   });
@@ -714,12 +806,18 @@ app.post("/payments/booking/create-order", authMiddleware, async (req, res) => {
     if (bike.archived || bike.active === false) {
       return res.status(409).json({ error: "This listing is currently unavailable." });
     }
-    const slotData = Array.isArray(bike.slots) ? bike.slots.find((item) => item.t === slot) : null;
-    if (!slotData || slotData.taken || !bike.avail) {
-      return res.status(409).json({ error: "This slot is no longer available." });
+    try {
+      validateBookingRange(bike, slot);
+    } catch (rangeError) {
+      return res.status(409).json({ error: getUserMessage(rangeError, "This time is no longer available.") });
+    }
+    if (!bike.avail) {
+      return res.status(409).json({ error: "This listing is no longer available." });
     }
 
-    const baseAmount = Number(bike.price || 0);
+    const hourlyRate = Number(bike.price || 0);
+    const hours = bookingHoursFromRange(slot);
+    const baseAmount = Number((hourlyRate * hours).toFixed(2));
     const totalAmount = Number((baseAmount * 1.08).toFixed(2));
     const amountPaise = Math.round(totalAmount * 100);
     const bookingRef = db.collection("bookings").doc();
@@ -752,6 +850,7 @@ app.post("/payments/booking/create-order", authMiddleware, async (req, res) => {
       ownerUid: bike.ownerUid || null,
       ownerPhone: bike.ownerPhone || "",
       slot,
+      rentalHours: hours,
       price: baseAmount,
       platformFee: Number((totalAmount - baseAmount).toFixed(2)),
       total: totalAmount,

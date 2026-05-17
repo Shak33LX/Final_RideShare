@@ -28,3 +28,7 @@ yarn-error.log*
 /.env.*
 _tmp_module_check.mjs
 tmp-video-frames/
+
+node_modules/
+dist/
+.env
